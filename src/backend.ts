@@ -181,6 +181,12 @@ export type DrainNodeResult = { node: string; evicted: number; skipped: number; 
 export type ContainerDirectoryContext = { workDir: string; homeDir: string };
 export type ContainerFileEntry = { name: string; path: string; kind: "file" | "directory" | "symlink"; size: number; modifiedAt: number; permissions: string; readable: boolean; writable: boolean };
 export type ContainerTextFile = { path: string; content: string };
+/** Local file resolved by the native dialog or a drag and drop, ready to stream. */
+export type SelectedUploadFile = { name: string; path: string; size: number };
+/** Resolved pick plus the per-file limit, so the UI can reject oversize files locally. */
+export type UploadSelection = { files: SelectedUploadFile[]; uploadLimitBytes: number };
+/** Bytes handed to the container so far for one streaming upload. */
+export type ContainerUploadProgress = { sent: number; total: number };
 export type TerminalEvent = { sessionId: string; eventType: "connected" | "output" | "disconnected" | "error"; data?: string | null };
 /** Batch from a follow-mode log stream; `ended` means the container stopped writing. */
 export type PodLogEvent = { streamId: string; eventType: "connected" | "lines" | "ended" | "error"; lines: string[]; error?: string | null };
@@ -253,7 +259,13 @@ export const backend = {
   listContainerFiles: (target: ContainerFileTarget, path: string) => call<ContainerFileEntry[]>("list_container_files", { request: { ...target, path } }),
   readContainerTextFile: (target: ContainerFileTarget, path: string) => call<ContainerTextFile>("read_container_text_file", { request: { ...target, path } }),
   writeContainerTextFile: (target: ContainerFileTarget, path: string, content: string) => call<void>("write_container_text_file", { request: { ...target, path, content } }),
-  uploadContainerFile: (target: ContainerFileTarget, path: string, data: number[], overwrite = false) => call<void>("upload_container_file", { request: { ...target, path, data, overwrite } }),
+  uploadContainerFile: (target: ContainerFileTarget, path: string, sourcePath: string, overwrite: boolean, onProgress: (progress: ContainerUploadProgress) => void) => {
+    const onEvent = new Channel<ContainerUploadProgress>();
+    onEvent.onmessage = onProgress;
+    return call<void>("upload_container_file", { request: { ...target, path, sourcePath, overwrite }, onProgress: onEvent });
+  },
+  /** Without `paths` the native file dialog opens; `paths` resolves a dropped selection. */
+  selectUploadFiles: (paths?: string[]) => call<UploadSelection | null>("select_upload_files", paths ? { paths } : undefined),
   createContainerDirectory: (target: ContainerFileTarget, path: string) => call<void>("create_container_directory", { request: { ...target, path } }),
   createContainerFile: (target: ContainerFileTarget, path: string) => call<void>("create_container_file", { request: { ...target, path } }),
   renameContainerPath: (target: ContainerFileTarget, path: string, newName: string) => call<void>("rename_container_path", { request: { ...target, path, newName } }),

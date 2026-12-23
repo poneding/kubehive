@@ -396,6 +396,48 @@
   background: transparent;
 }
 
+.file-upload-progress {
+  flex: 0 0 auto;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--file-border);
+  color: #9edcc0;
+  background: #101a15;
+  font-size: 11px;
+}
+
+.file-upload-progress>span {
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-upload-progress-track {
+  flex: 1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: #1d2a23;
+}
+
+.file-upload-progress-track>i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--file-accent);
+  transition: width 140ms linear;
+}
+
+.file-upload-progress small {
+  color: #78a08b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .file-explorer-scroll-area {
   min-height: 0;
   flex: 1;
@@ -1096,6 +1138,19 @@
   color: #993741;
   border-color: #ecc4c8;
   background: #fbeaec;
+}
+
+.file-theme-light .file-upload-progress {
+  color: #1c6244;
+  background: #eef7f2;
+}
+
+.file-theme-light .file-upload-progress-track {
+  background: #d8e5dd;
+}
+
+.file-theme-light .file-upload-progress small {
+  color: #5c7c6b;
 }
 
 .file-theme-light .file-dialog-backdrop {

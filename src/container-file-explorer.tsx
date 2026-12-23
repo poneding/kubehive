@@ -3,8 +3,9 @@ import {
   Folder, FolderOpen, FolderPlus, Grid2X2, HardDrive, House, List, LoaderCircle, MoreHorizontal,
   PenLine, Pencil, RefreshCw, Save, Search, Trash2, Upload, X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { backend, nativeBackendAvailable, type ContainerFileEntry, type ContainerFileTarget } from "./backend";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { backend, nativeBackendAvailable, type ContainerFileEntry, type ContainerFileTarget, type ContainerUploadProgress, type SelectedUploadFile } from "./backend";
 import { openContextMenu } from "./context-menu";
 import { tr, type AppLanguage } from "./i18n";
 import { Badge, Button, ScrollArea } from "@/components/ui";
@@ -15,6 +16,11 @@ type FileViewMode = "list" | "grid";
 type FileOperation = "create-file" | "create-directory" | "rename" | "move" | "copy";
 type OperationDialog = { operation: FileOperation; entry?: ContainerFileEntry; entries?: ContainerFileEntry[] };
 type DeleteDialogState = { entries: ContainerFileEntry[] };
+type UploadProgressState = { name: string; index: number; count: number; sent: number; total: number };
+
+/** Mounted explorers, so the coordinate-less Linux drop path only claims a
+ * drop when there is exactly one explorer that could own it. */
+let mountedExplorers = 0;
 
 function normalizePath(value: string) {
   const parts: string[] = [];
@@ -36,8 +42,8 @@ function parentPath(path: string) {
 }
 
 function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return bytes === 0 ? "—" : "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  if (!Number.isFinite(bytes) || bytes <= 0) return bytes === 0 ? "0 B" : "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   const power = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
   const value = bytes / 1024 ** power;
   return `${value >= 10 || power === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[power]}`;
@@ -152,11 +158,50 @@ export function ContainerFileExplorer({ target, targetLoading = false, targetUna
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
   const [editor, setEditor] = useState<{ path: string; content: string; original: string; writable: boolean } | null>(null);
   const [editorBusy, setEditorBusy] = useState(false);
-  const uploadRef = useRef<HTMLInputElement>(null);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const explorerRef = useRef<HTMLDivElement>(null);
+  const uploadHandlerRef = useRef<(files: SelectedUploadFile[], limitBytes: number) => Promise<void>>(async () => {});
   const snapshotChangeRef = useRef(onSnapshotChange);
   snapshotChangeRef.current = onSnapshotChange;
 
   useEffect(() => { localStorage.setItem("kubehive.fileExplorerView", view); }, [view]);
+  useEffect(() => {
+    mountedExplorers += 1;
+    return () => { mountedExplorers -= 1; };
+  }, []);
+  // Dropped files arrive as Tauri events carrying local paths; the webview
+  // never exposes them through HTML5 drag events. Positions are physical
+  // pixels, so they are scaled before comparing with the explorer's box.
+  useEffect(() => {
+    if (!nativeBackendAvailable) return;
+    let stop: (() => void) | undefined;
+    let cancelled = false;
+    const pointerInside = (position: { x: number; y: number }) => {
+      const element = explorerRef.current;
+      if (!element) return false;
+      // WebKitGTK reports no drop coordinates; accept the drop rather than
+      // silently ignoring it, but only when one explorer could own it.
+      if (position.x === 0 && position.y === 0) return mountedExplorers === 1;
+      const scale = window.devicePixelRatio || 1;
+      return [scale, 1].some((factor) => {
+        const node = document.elementFromPoint(position.x / factor, position.y / factor);
+        return Boolean(node && element.contains(node));
+      });
+    };
+    void getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (payload.type === "enter" || payload.type === "over") { setDragging(pointerInside(payload.position)); return; }
+      if (payload.type === "leave") { setDragging(false); return; }
+      setDragging(false);
+      if (!pointerInside(payload.position)) return;
+      void (async () => {
+        try {
+          const selection = await backend.selectUploadFiles(payload.paths);
+          if (selection && selection.files.length > 0) await uploadHandlerRef.current(selection.files, selection.uploadLimitBytes);
+        } catch (nextError) { setError(String(nextError)); }
+      })();
+    }).then((unlisten) => { if (cancelled) unlisten(); else stop = unlisten; });
+    return () => { cancelled = true; stop?.(); };
+  }, []);
   const targetChanged = Boolean(target) && containerStateTarget !== targetKey;
   useEffect(() => {
     if (!target) {
@@ -386,27 +431,41 @@ export function ContainerFileExplorer({ target, targetLoading = false, targetUna
     finally { setBusy(false); }
   };
 
-  const uploadFiles = async (files: FileList | File[]) => {
-    if (!target || files.length === 0) return;
-    setBusy(true); setError("");
+  const uploadFiles = async (files: SelectedUploadFile[], limitBytes: number) => {
+    if (!target || containerState !== "ready" || busy || files.length === 0) return;
+    setError("");
+    const oversized = files.find((file) => file.size > limitBytes);
+    if (oversized) { setError(tr(language, "uploadLimit", { name: oversized.name, limit: formatBytes(limitBytes) })); return; }
+    setBusy(true); setUploadProgress(null);
     let uploaded = 0;
     try {
       if (!nativeBackendAvailable) throw new Error(tr(language, "nativeAppRequired"));
-      for (const file of Array.from(files)) {
-        if (file.size > 64 * 1024 * 1024) throw new Error(tr(language, "uploadLimit", { name: file.name }));
+      for (const [index, file] of files.entries()) {
         const destination = joinPath(path, file.name);
-        const data = Array.from(new Uint8Array(await file.arrayBuffer()));
+        const onProgress = (progress: ContainerUploadProgress) => setUploadProgress({ name: file.name, index: index + 1, count: files.length, sent: progress.sent, total: progress.total });
+        onProgress({ sent: 0, total: file.size });
         try {
-          await backend.uploadContainerFile(target, destination, data, false);
+          await backend.uploadContainerFile(target, destination, file.path, false, onProgress);
         } catch (uploadError) {
           if (!String(uploadError).toLowerCase().includes("exists") || !window.confirm(tr(language, "overwritePrompt", { path: destination }))) throw uploadError;
-          await backend.uploadContainerFile(target, destination, data, true);
+          await backend.uploadContainerFile(target, destination, file.path, true, onProgress);
         }
         uploaded += 1;
       }
       onToast("success", tr(language, "uploaded", { count: uploaded, plural: uploaded === 1 ? "" : "s", path })); refresh();
     } catch (nextError) { setError(tr(language, "uploadFailed", { count: uploaded, plural: uploaded === 1 ? "" : "s", error: String(nextError) })); }
-    finally { setBusy(false); if (uploadRef.current) uploadRef.current.value = ""; }
+    finally { setBusy(false); setUploadProgress(null); }
+  };
+  uploadHandlerRef.current = uploadFiles;
+
+  const chooseUploadFiles = async () => {
+    if (!target || busy || containerState !== "ready") return;
+    setError("");
+    try {
+      if (!nativeBackendAvailable) throw new Error(tr(language, "nativeAppRequired"));
+      const selection = await backend.selectUploadFiles();
+      if (selection && selection.files.length > 0) await uploadFiles(selection.files, selection.uploadLimitBytes);
+    } catch (nextError) { setError(String(nextError)); }
   };
 
   const openEntryMenu = (event: ReactMouseEvent, entry: ContainerFileEntry) => {
@@ -436,14 +495,14 @@ export function ContainerFileExplorer({ target, targetLoading = false, targetUna
     ? <div className="file-explorer-state"><LoaderCircle className="spin" size={22} /><strong>{tr(language, "connectingToFilesystem")}</strong><span>{tr(language, "loadingDirectoryContext")}</span></div>
     : <div className="file-explorer-unavailable"><HardDrive size={26} /><strong>{targetUnavailableTitle ?? tr(language, "containerFilesUnavailable")}</strong><span>{targetUnavailableMessage ?? tr(language, "filesystemCouldNotReach")}</span></div>;
 
-  return <div className={cn("container-file-explorer", `file-theme-${appTheme}`, dragging && "is-dragging")} onDragEnter={(event) => { event.preventDefault(); setDragging(true); }} onDragOver={(event) => event.preventDefault()} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false); }} onDrop={(event: DragEvent<HTMLDivElement>) => { event.preventDefault(); setDragging(false); void uploadFiles(event.dataTransfer.files); }}>
+  return <div ref={explorerRef} className={cn("container-file-explorer", `file-theme-${appTheme}`, dragging && "is-dragging")}>
     <div className="file-explorer-toolbar">
       {sessionTargetControls && <><div className="file-explorer-session-controls">{sessionTargetControls}</div><span className="file-session-action-divider" /></>}
       <div className="file-navigation-actions"><Button variant="ghost" size="icon" aria-label={tr(language, "backToParentFolder")} title={tr(language, "parentFolder")} disabled={!path || path === "/" || loading || busy || containerState !== "ready"} onClick={() => navigate(parentPath(path))}><ArrowUp size={14} /></Button><Button variant="ghost" size="icon" aria-label={tr(language, "homeDirectory")} title={homeDir ? `${tr(language, "homeDirectory")} · ${homeDir}` : tr(language, "homeDirectory")} disabled={!homeDir || path === homeDir || loading || busy || containerState !== "ready"} onClick={() => navigate(homeDir)}><House size={14} /></Button><Button variant="ghost" size="icon" aria-label={tr(language, "workingDirectory")} title={workDir ? `${tr(language, "workingDirectory")} · ${workDir}` : tr(language, "workingDirectory")} disabled={!workDir || path === workDir || loading || busy || containerState !== "ready"} onClick={() => navigate(workDir)}><FolderOpen size={14} /></Button><Button variant="ghost" size="icon" aria-label={tr(language, "refreshFiles")} title={tr(language, "refresh")} disabled={!path || loading || busy || targetChanged} onClick={refresh}><RefreshCw className={cn(loading && "spin")} size={14} /></Button></div>
       <ScrollArea className="file-breadcrumbs" scrollbars="horizontal" type="scroll" viewportClassName="file-breadcrumbs-viewport" viewportProps={{ "aria-label": tr(language, "currentPath") }}><div className="file-breadcrumbs-content"><button aria-label={tr(language, "filesystemRoot")} title={tr(language, "filesystemRoot")} onClick={() => navigate("/")}><HardDrive size={12} /></button>{!targetChanged && breadcrumbs.map((part, index) => <span key={`${part}-${index}`}><i aria-hidden="true">/</i><button onClick={() => navigate(`/${breadcrumbs.slice(0, index + 1).join("/")}`)}>{part}</button></span>)}</div></ScrollArea>
       <label className="file-search"><Search size={13} /><input aria-label={tr(language, "filterFiles")} value={query} placeholder={tr(language, "filterFiles")} onChange={(event) => setQuery(event.target.value)} />{query && <button aria-label={tr(language, "clear")} onClick={() => setQuery("")}><X size={11} /></button>}</label>
       <span className="file-action-divider" />
-      <Button variant="ghost" size="icon" aria-label={tr(language, "uploadFiles")} title={tr(language, "uploadFiles")} disabled={busy || containerState !== "ready"} onClick={() => uploadRef.current?.click()}><Upload size={14} /></Button><input ref={uploadRef} hidden type="file" multiple onChange={(event) => { if (event.target.files) void uploadFiles(event.target.files); }} />
+      <Button variant="ghost" size="icon" aria-label={tr(language, "uploadFiles")} title={tr(language, "uploadFiles")} disabled={busy || containerState !== "ready"} onClick={() => void chooseUploadFiles()}><Upload size={14} /></Button>
       <Button variant="ghost" size="icon" aria-label={tr(language, "newFile")} title={tr(language, "newFile")} disabled={busy || containerState !== "ready"} onClick={() => setDialog({ operation: "create-file" })}><FilePlus2 size={14} /></Button>
       <Button variant="ghost" size="icon" aria-label={tr(language, "newFolder")} title={tr(language, "newFolder")} disabled={busy || containerState !== "ready"} onClick={() => setDialog({ operation: "create-directory" })}><FolderPlus size={14} /></Button>
       <div className="file-toolbar-end">
@@ -452,6 +511,7 @@ export function ContainerFileExplorer({ target, targetLoading = false, targetUna
       </div>
     </div>
     {!targetChanged && error && <div className="file-explorer-error" role="alert"><span>{error}</span><button onClick={() => setError("")} aria-label={tr(language, "dismiss")}><X size={12} /></button></div>}
+    {uploadProgress && <div className="file-upload-progress"><LoaderCircle className="spin" size={13} /><span role="status" aria-live="polite">{tr(language, "uploadingFile", { name: uploadProgress.name, index: uploadProgress.index, count: uploadProgress.count })}</span><div className="file-upload-progress-track"><i style={{ width: `${uploadProgress.total > 0 ? Math.min(100, Math.round((uploadProgress.sent / uploadProgress.total) * 100)) : 0}%` }} /></div><small>{formatBytes(uploadProgress.sent)} / {formatBytes(uploadProgress.total)}</small></div>}
     {editor ? <div className="file-text-editor">
       <header><Button variant="ghost" size="icon" aria-label={tr(language, "backToFiles")} title={tr(language, "backToFiles")} onClick={() => setEditor(null)}><ArrowLeft size={14} /></Button><Pencil size={15} /><div><strong>{editor.path.split("/").at(-1)}</strong><small>{editor.path}</small></div>{!editor.writable && <Badge tone="neutral">{tr(language, "readOnly")}</Badge>}{editor.content !== editor.original && <Badge tone="amber">{tr(language, "modified")}</Badge>}<Button size="sm" disabled={!editor.writable || editorBusy || editor.content === editor.original} onClick={() => void saveEditor()}>{editorBusy ? <LoaderCircle className="spin" size={13} /> : <Save size={13} />}{tr(language, "save")}</Button></header>
       <textarea aria-label={tr(language, "editFile", { path: editor.path })} readOnly={!editor.writable} spellCheck={false} value={editor.content} style={{ fontFamily: monoFont, fontSize: contentFontSize }} onChange={(event) => setEditor({ ...editor, content: event.target.value })} onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { event.preventDefault(); void saveEditor(); } }} />

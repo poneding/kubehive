@@ -913,8 +913,82 @@ async fn write_container_text_file(
 async fn upload_container_file(
     registry: State<'_, Arc<ClusterRegistry>>,
     request: ContainerUploadRequest,
+    on_progress: Channel<ContainerUploadProgress>,
 ) -> Result<(), String> {
-    container_files::upload(&registry, request).await
+    container_files::upload(&registry, request, on_progress).await
+}
+
+/// Native multi-select dialog for upload sources. `None` means the dialog was
+/// cancelled.
+async fn pick_upload_paths(app: &tauri::AppHandle) -> Result<Option<Vec<PathBuf>>, String> {
+    let app_handle = app.clone();
+    let selected = tokio::task::spawn_blocking(move || {
+        app_handle
+            .dialog()
+            .file()
+            .set_title("Select files to upload")
+            .blocking_pick_files()
+    })
+    .await
+    .map_err(|error| format!("Unable to open the upload file chooser: {error}"))?;
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    selected
+        .into_iter()
+        .map(|file| file.into_path())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Unable to read the selected file path: {error}"))
+        .map(Some)
+}
+
+/// Resolves the local files a user wants to upload. Without `paths` the native
+/// dialog opens; with `paths` (a drag and drop) the listed entries are resolved
+/// in place, and an empty list is simply an empty selection. Folders are
+/// skipped because only regular files can be streamed into a container.
+#[tauri::command]
+async fn select_upload_files(
+    app: tauri::AppHandle,
+    paths: Option<Vec<String>>,
+) -> Result<Option<UploadSelection>, String> {
+    let resolved = match paths {
+        Some(paths) => paths.into_iter().map(PathBuf::from).collect::<Vec<_>>(),
+        None => match pick_upload_paths(&app).await? {
+            Some(resolved) => resolved,
+            None => return Ok(None),
+        },
+    };
+
+    let requested = resolved.len();
+    let mut files = Vec::with_capacity(requested);
+    for path in resolved {
+        let metadata = fs::metadata(&path)
+            .map_err(|error| format!("Unable to read {}: {error}", path.display()))?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let display = path.display().to_string();
+        let path = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| format!("{display} is not a valid UTF-8 path"))?;
+        files.push(SelectedUploadFile {
+            name,
+            path,
+            size: metadata.len(),
+        });
+    }
+    if files.is_empty() && requested > 0 {
+        return Err("Only regular files can be uploaded into a container".into());
+    }
+    Ok(Some(UploadSelection {
+        files,
+        upload_limit_bytes: container_files::MAX_UPLOAD_BYTES,
+    }))
 }
 
 #[tauri::command]
@@ -1477,6 +1551,7 @@ pub fn run() {
             read_container_text_file,
             write_container_text_file,
             upload_container_file,
+            select_upload_files,
             create_container_directory,
             create_container_file,
             rename_container_path,

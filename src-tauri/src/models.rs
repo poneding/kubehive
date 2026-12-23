@@ -425,15 +425,47 @@ pub struct ContainerWriteTextRequest {
     pub content: String,
 }
 
+/// Streams one local file into a container path. The desktop process reads the
+/// file from disk while the exec stream is open, so the payload never has to
+/// fit in memory.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerUploadRequest {
     #[serde(flatten)]
     pub target: ContainerFileTarget,
+    /// Destination path inside the container.
     pub path: String,
-    pub data: Vec<u8>,
+    /// Local filesystem path of the file to stream.
+    pub source_path: String,
     #[serde(default)]
     pub overwrite: bool,
+}
+
+/// One local file resolved for upload, either picked in the native dialog or
+/// dropped onto the file explorer.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectedUploadFile {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+}
+
+/// A resolved upload selection plus the per-file limit, so the UI can reject an
+/// oversized pick immediately and keep the message localized.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadSelection {
+    pub files: Vec<SelectedUploadFile>,
+    pub upload_limit_bytes: u64,
+}
+
+/// Bytes handed to the container for one streaming upload.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerUploadProgress {
+    pub sent: u64,
+    pub total: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

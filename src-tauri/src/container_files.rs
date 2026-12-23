@@ -10,12 +10,53 @@ use kube::{
     Client,
 };
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncWriteExt;
+use tauri::ipc::Channel;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 const MAX_BATCH_PATHS: usize = 1_000;
-const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Per-file upload ceiling. Uploads stream from the local file while the exec
+/// stdin stream is open, so this only guards against a mistyped selection; it
+/// is not a memory constraint.
+pub const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Read buffer used while streaming a local file into the exec stdin stream.
+const UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
+/// Progress is reported at most once per this many bytes.
+const UPLOAD_PROGRESS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Streams stdin into a `.part` file beside the destination and renames it into
+/// place only once the byte count matches, so a dropped connection, a container
+/// restart or a disk error can never leave a truncated file at a real path.
+///
+/// `$1` is the destination, `$2` the expected byte count and `$3` is `1` when an
+/// existing destination may be replaced.
+const UPLOAD_SCRIPT: &str = r#"set -eu
+dest=$1
+expected=$2
+# Follow a symlinked destination so the upload keeps writing through the link
+# instead of replacing it with a regular file.
+if [ -L "$dest" ]; then
+  resolved=$(readlink -f "$dest" 2>/dev/null || true)
+  [ -z "$resolved" ] || dest=$resolved
+fi
+[ ! -d "$dest" ] || { echo 'Path is a directory' >&2; exit 20; }
+if [ "$3" != "1" ]; then
+  [ ! -e "$dest" ] && [ ! -L "$dest" ] || { echo 'Destination already exists' >&2; exit 20; }
+fi
+dir=${dest%/*}
+[ -n "$dir" ] || dir=/
+tmp="$dir/.kubehive-upload-$$.part"
+trap 'rm -f "$tmp"' EXIT INT TERM HUP
+cat > "$tmp"
+actual=$(wc -c < "$tmp" | tr -d ' ')
+[ "$actual" -eq "$expected" ] || { echo "Upload incomplete: received $actual of $expected bytes" >&2; exit 22; }
+mode=
+[ ! -e "$dest" ] || mode=$(stat -c %a "$dest" 2>/dev/null || stat -f %Lp "$dest" 2>/dev/null || true)
+[ -z "$mode" ] || chmod "$mode" "$tmp"
+mv -f "$tmp" "$dest"
+"#;
+
 const DELETE_PATHS_SCRIPT: &str = r#"
 set -u
 requested=$#
@@ -159,28 +200,57 @@ pub async fn write_text(
 pub async fn upload(
     registry: &ClusterRegistry,
     request: ContainerUploadRequest,
+    on_progress: Channel<ContainerUploadProgress>,
 ) -> Result<(), String> {
-    if request.data.len() > MAX_UPLOAD_BYTES {
-        return Err(format!(
-            "Uploads are limited to {MAX_UPLOAD_BYTES} bytes per file"
-        ));
+    let trimmed = request.source_path.trim();
+    if trimmed.is_empty() {
+        return Err("No local file was selected for upload".into());
     }
+    let source = PathBuf::from(trimmed);
+    let size = validate_upload_source(&source, MAX_UPLOAD_BYTES).await?;
     let path = normalize_container_path(&request.path)?;
     reject_root_mutation(&path)?;
-    let script = if request.overwrite {
-        "set -eu\n[ ! -d \"$1\" ] || { echo 'Path is a directory' >&2; exit 20; }\ncat > \"$1\""
-    } else {
-        "set -eu\n[ ! -e \"$1\" ] && [ ! -L \"$1\" ] || { echo 'Destination already exists' >&2; exit 20; }\ncat > \"$1\""
-    };
-    exec_shell(
+    let file = tokio::fs::File::open(&source)
+        .await
+        .map_err(|error| format!("Unable to read {}: {error}", source.display()))?;
+    exec_shell_stream(
         registry,
         &request.target,
-        script,
-        &[path],
-        Some(request.data),
+        UPLOAD_SCRIPT,
+        &[
+            path,
+            size.to_string(),
+            if request.overwrite { "1" } else { "0" }.to_string(),
+        ],
+        file,
+        size,
+        on_progress,
     )
     .await?;
     Ok(())
+}
+
+/// Checks a local upload source before the container stream is opened, so a
+/// wrong selection fails without touching the cluster. Returns the size that
+/// progress reporting will use as the total.
+async fn validate_upload_source(source: &Path, limit: u64) -> Result<u64, String> {
+    let metadata = tokio::fs::metadata(source)
+        .await
+        .map_err(|error| format!("Unable to read {}: {error}", source.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "{} is not a regular file and cannot be uploaded",
+            source.display()
+        ));
+    }
+    if metadata.len() > limit {
+        return Err(format!(
+            "{} is larger than the {} per-file upload limit",
+            source.display(),
+            format_bytes(limit)
+        ));
+    }
+    Ok(metadata.len())
 }
 
 pub async fn create_directory(
@@ -461,6 +531,17 @@ struct CommandOutput {
     stdout: Vec<u8>,
 }
 
+/// Stdin payload for a container command. Uploads stream straight from the
+/// local file so the whole file never has to be buffered in memory.
+enum Stdin {
+    Bytes(Vec<u8>),
+    File {
+        file: tokio::fs::File,
+        total: u64,
+        progress: Channel<ContainerUploadProgress>,
+    },
+}
+
 async fn exec_shell(
     registry: &ClusterRegistry,
     target: &ContainerFileTarget,
@@ -468,7 +549,41 @@ async fn exec_shell(
     args: &[String],
     input: Option<Vec<u8>>,
 ) -> Result<CommandOutput, String> {
+    exec_shell_with(registry, target, script, args, input.map(Stdin::Bytes)).await
+}
+
+async fn exec_shell_stream(
+    registry: &ClusterRegistry,
+    target: &ContainerFileTarget,
+    script: &str,
+    args: &[String],
+    file: tokio::fs::File,
+    total: u64,
+    progress: Channel<ContainerUploadProgress>,
+) -> Result<CommandOutput, String> {
+    exec_shell_with(
+        registry,
+        target,
+        script,
+        args,
+        Some(Stdin::File {
+            file,
+            total,
+            progress,
+        }),
+    )
+    .await
+}
+
+async fn exec_shell_with(
+    registry: &ClusterRegistry,
+    target: &ContainerFileTarget,
+    script: &str,
+    args: &[String],
+    stdin: Option<Stdin>,
+) -> Result<CommandOutput, String> {
     validate_target(target)?;
+    let has_stdin = stdin.is_some();
     let client = registry.streaming_client(&target.cluster_id).await?;
     let command = shell_command(script, args, target.host_root);
     let mut params = AttachParams {
@@ -476,7 +591,7 @@ async fn exec_shell(
             .container
             .clone()
             .filter(|value| !value.trim().is_empty()),
-        stdin: input.is_some(),
+        stdin: has_stdin,
         stdout: true,
         stderr: true,
         tty: false,
@@ -496,7 +611,7 @@ async fn exec_shell(
     let mut stderr_reader = process
         .stderr()
         .ok_or_else(|| "The container file stream did not provide stderr".to_string())?;
-    let mut stdin_writer = if input.is_some() {
+    let mut stdin_writer = if has_stdin {
         Some(
             process
                 .stdin()
@@ -506,19 +621,32 @@ async fn exec_shell(
         None
     };
     let write = async move {
-        if let (Some(mut writer), Some(data)) = (stdin_writer.take(), input) {
-            writer
-                .write_all(&data)
-                .await
-                .map_err(|error| format!("Unable to upload file data: {error}"))?;
-            writer
-                .shutdown()
-                .await
-                .map_err(|error| format!("Unable to finish the upload stream: {error}"))?;
+        let mut write_error = None;
+        if let (Some(mut writer), Some(stdin)) = (stdin_writer.take(), stdin) {
+            let written = match stdin {
+                Stdin::Bytes(data) => writer
+                    .write_all(&data)
+                    .await
+                    .map_err(|error| format!("Unable to upload file data: {error}")),
+                Stdin::File {
+                    mut file,
+                    total,
+                    progress,
+                } => stream_file(&mut writer, &mut file, total, &progress).await,
+            };
+            if let Err(error) = written {
+                write_error = Some(error);
+            }
+            // A rejected upload (an existing destination, for example) breaks
+            // stdin; the container's own message is reported instead.
+            if let Err(error) = writer.shutdown().await {
+                write_error
+                    .get_or_insert_with(|| format!("Unable to finish the upload stream: {error}"));
+            }
         }
-        Ok::<(), String>(())
+        Ok::<Option<String>, String>(write_error)
     };
-    let (_, stdout, stderr_bytes) = tokio::try_join!(
+    let (write_failure, stdout, stderr_bytes) = tokio::try_join!(
         write,
         read_limited(&mut stdout_reader, "container command output"),
         read_limited(&mut stderr_reader, "container command errors"),
@@ -544,7 +672,47 @@ async fn exec_shell(
             status_error.as_deref(),
         ));
     }
+    // The container accepted the command, so a stdin failure is the real cause.
+    if let Some(failure) = write_failure {
+        return Err(failure);
+    }
     Ok(CommandOutput { stdout })
+}
+
+/// Streams a local file into the exec stdin stream, reporting progress as it
+/// goes. The buffer stays small no matter how large the file is.
+async fn stream_file<W>(
+    writer: &mut W,
+    file: &mut tokio::fs::File,
+    total: u64,
+    progress: &Channel<ContainerUploadProgress>,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0_u8; UPLOAD_CHUNK_BYTES];
+    let mut sent = 0_u64;
+    let mut reported = 0_u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .await
+            .map_err(|error| format!("Unable to read the upload source: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..read])
+            .await
+            .map_err(|error| format!("Unable to upload file data: {error}"))?;
+        sent += read as u64;
+        if sent - reported >= UPLOAD_PROGRESS_BYTES || sent >= total {
+            reported = sent;
+            // A closed window drops the receiver; the transfer must continue.
+            let _ = progress.send(ContainerUploadProgress { sent, total });
+        }
+    }
+    Ok(())
 }
 
 async fn exec_shell_to_file(
@@ -760,6 +928,24 @@ fn parent_path(path: &str) -> String {
         .to_string()
 }
 
+/// Renders a byte count for user-facing limit messages.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else if value >= 10.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 fn base_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -835,7 +1021,59 @@ async fn finalize_download(partial: &Path, destination: &Path) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    /// The upload script always runs against container (POSIX) paths. On
+    /// Windows the harness hands it drive-letter paths with forward slashes so
+    /// MSYS `sh` can still act on them.
+    fn script_path(path: &Path) -> String {
+        let text = path.to_string_lossy();
+        if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// Runs the upload script the way the container does: the payload arrives on
+    /// stdin, everything else is an argument.
+    fn run_upload_script(
+        destination: &Path,
+        expected: u64,
+        overwrite: bool,
+        data: &[u8],
+    ) -> std::process::Output {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(UPLOAD_SCRIPT)
+            .arg("kubehive")
+            .arg(script_path(destination))
+            .arg(expected.to_string())
+            .arg(if overwrite { "1" } else { "0" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The script exits before reading stdin when it rejects the destination,
+        // so a broken pipe here is expected.
+        let _ = child.stdin.as_mut().unwrap().write_all(data);
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    }
+
+    /// Partial upload files left behind by the script, if any.
+    fn partial_uploads(directory: &Path) -> Vec<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".kubehive-upload-"))
+            .collect()
+    }
 
     #[test]
     fn normalizes_absolute_container_paths() {
@@ -982,5 +1220,121 @@ mod tests {
             "new content"
         );
         assert!(!partial.exists());
+    }
+
+    #[test]
+    fn upload_limits_are_reported_in_readable_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MiB");
+        assert_eq!(format_bytes(MAX_UPLOAD_BYTES), "4.0 GiB");
+    }
+
+    #[tokio::test]
+    async fn upload_sources_must_be_regular_files_within_the_limit() {
+        let temporary = tempfile::tempdir().unwrap();
+        let file = temporary.path().join("payload.bin");
+        tokio::fs::write(&file, "0123456789").await.unwrap();
+
+        assert_eq!(validate_upload_source(&file, 10).await.unwrap(), 10);
+
+        let too_large = validate_upload_source(&file, 9).await.unwrap_err();
+        assert!(too_large.contains("9 B per-file upload limit"));
+
+        let directory = validate_upload_source(temporary.path(), MAX_UPLOAD_BYTES)
+            .await
+            .unwrap_err();
+        assert!(directory.contains("is not a regular file"));
+
+        let missing = validate_upload_source(&temporary.path().join("missing"), MAX_UPLOAD_BYTES)
+            .await
+            .unwrap_err();
+        assert!(missing.contains("Unable to read"));
+    }
+
+    #[test]
+    fn upload_script_replaces_the_destination_and_keeps_its_mode() {
+        let temporary = tempfile::tempdir().unwrap();
+        let destination = temporary.path().join("app.conf");
+        std::fs::write(&destination, "old content").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let output = run_upload_script(&destination, 11, true, b"new content");
+
+        assert!(
+            output.status.success(),
+            "upload script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "new content"
+        );
+        assert!(partial_uploads(temporary.path()).is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "the existing mode is preserved");
+        }
+    }
+
+    #[test]
+    fn upload_script_creates_a_new_destination() {
+        let temporary = tempfile::tempdir().unwrap();
+        let destination = temporary.path().join("nested").join("app.conf");
+        std::fs::create_dir(temporary.path().join("nested")).unwrap();
+
+        let output = run_upload_script(&destination, 11, false, b"new content");
+
+        assert!(output.status.success());
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "new content"
+        );
+        assert!(partial_uploads(temporary.path().join("nested").as_path()).is_empty());
+    }
+
+    #[test]
+    fn upload_script_keeps_the_existing_file_when_the_stream_is_short() {
+        let temporary = tempfile::tempdir().unwrap();
+        let destination = temporary.path().join("app.conf");
+        std::fs::write(&destination, "old content").unwrap();
+
+        let output = run_upload_script(&destination, 32, true, b"partial");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(stderr.contains("Upload incomplete: received 7 of 32 bytes"));
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "old content"
+        );
+        assert!(partial_uploads(temporary.path()).is_empty());
+    }
+
+    #[test]
+    fn upload_script_refuses_an_existing_destination_without_overwrite() {
+        let temporary = tempfile::tempdir().unwrap();
+        let destination = temporary.path().join("app.conf");
+        std::fs::write(&destination, "old content").unwrap();
+
+        let output = run_upload_script(&destination, 11, false, b"new content");
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Destination already exists"));
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "old content"
+        );
+        assert!(partial_uploads(temporary.path()).is_empty());
     }
 }
