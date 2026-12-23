@@ -18,6 +18,7 @@ mod resources;
 mod terminal;
 
 use chrono::Utc;
+use container_files::UploadSources;
 use helm::HelmCatalog;
 use logs::LogStreamRegistry;
 use models::*;
@@ -912,10 +913,11 @@ async fn write_container_text_file(
 #[tauri::command]
 async fn upload_container_file(
     registry: State<'_, Arc<ClusterRegistry>>,
+    sources: State<'_, Arc<UploadSources>>,
     request: ContainerUploadRequest,
     on_progress: Channel<ContainerUploadProgress>,
 ) -> Result<(), String> {
-    container_files::upload(&registry, request, on_progress).await
+    container_files::upload(&registry, &sources, request, on_progress).await
 }
 
 /// Native multi-select dialog for upload sources. `None` means the dialog was
@@ -942,17 +944,30 @@ async fn pick_upload_paths(app: &tauri::AppHandle) -> Result<Option<Vec<PathBuf>
         .map(Some)
 }
 
-/// Resolves the local files a user wants to upload. Without `paths` the native
-/// dialog opens; with `paths` (a drag and drop) the listed entries are resolved
-/// in place, and an empty list is simply an empty selection. Folders are
-/// skipped because only regular files can be streamed into a container.
+/// Resolves the local files a user wants to upload and remembers them as
+/// allowed upload sources. Without `paths` the native dialog opens; with
+/// `paths` (a drag and drop) the listed entries are resolved in place, and an
+/// empty list is simply an empty selection. Folders are skipped because only
+/// regular files can be streamed into a container.
 #[tauri::command]
 async fn select_upload_files(
     app: tauri::AppHandle,
+    sources: State<'_, Arc<UploadSources>>,
     paths: Option<Vec<String>>,
 ) -> Result<Option<UploadSelection>, String> {
     let resolved = match paths {
-        Some(paths) => paths.into_iter().map(PathBuf::from).collect::<Vec<_>>(),
+        // A drop is only trusted when the native drag and drop handler recorded
+        // the same paths, so the webview cannot resolve a selection it made up.
+        Some(paths) => {
+            let requested = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+            if !requested.is_empty() && !sources.take_drop(&requested) {
+                return Err(
+                    "Those files were not dropped onto the window. Drop them again to upload."
+                        .into(),
+                );
+            }
+            requested
+        }
         None => match pick_upload_paths(&app).await? {
             Some(resolved) => resolved,
             None => return Ok(None),
@@ -976,6 +991,10 @@ async fn select_upload_files(
             .into_os_string()
             .into_string()
             .map_err(|_| format!("{display} is not a valid UTF-8 path"))?;
+        let canonical = tokio::fs::canonicalize(&path)
+            .await
+            .map_err(|error| format!("Unable to read {path}: {error}"))?;
+        sources.allow(canonical);
         files.push(SelectedUploadFile {
             name,
             path,
@@ -1438,6 +1457,15 @@ fn create_tray_icon(app: &tauri::App) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Mirrors every OS drop into the upload allowlist. The webview receives
+        // the same paths, but only the paths recorded here can be resolved.
+        .on_webview_event(|webview, event| {
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                if let Some(sources) = webview.try_state::<Arc<UploadSources>>() {
+                    sources.record_drop(paths);
+                }
+            }
+        })
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             let window_states =
@@ -1467,6 +1495,7 @@ pub fn run() {
             app.manage(Arc::new(ClusterConnectionRegistry::default()));
             app.manage(Arc::new(WatchRegistry::default()));
             app.manage(Arc::new(LogStreamRegistry::default()));
+            app.manage(Arc::new(UploadSources::default()));
             app.manage(Arc::new(TerminalRegistry::default()));
             app.manage(container_terminals.clone());
             app.manage(node_files.clone());

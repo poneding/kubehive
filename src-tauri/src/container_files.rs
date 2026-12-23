@@ -9,7 +9,12 @@ use kube::{
     api::{Api, AttachParams},
     Client,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tauri::ipc::Channel;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
@@ -23,6 +28,12 @@ pub const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
 /// Progress is reported at most once per this many bytes.
 const UPLOAD_PROGRESS_BYTES: u64 = 4 * 1024 * 1024;
+/// Local upload sources remembered per session; enough for several picker and
+/// drop rounds without letting the list grow for the whole process lifetime.
+const MAX_REMEMBERED_SOURCES: usize = 256;
+/// How long the paths of an OS drop stay resolvable before the user has to drop
+/// the files again.
+const DROP_TTL: Duration = Duration::from_secs(300);
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Streams stdin into a `.part` file beside the destination and renames it into
@@ -56,6 +67,88 @@ mode=
 [ -z "$mode" ] || chmod "$mode" "$tmp"
 mv -f "$tmp" "$dest"
 "#;
+
+/// Local files the user picked for upload in this session. The webview can name
+/// any path, so [`upload`] only accepts files that the native dialog or a drop
+/// resolved first. Entries are canonical paths, so a symlink cannot be swapped
+/// for a different file between the picker and the upload.
+#[derive(Default)]
+pub struct UploadSources {
+    state: Mutex<UploadState>,
+}
+
+#[derive(Default)]
+struct UploadState {
+    allowed: VecDeque<PathBuf>,
+    /// Paths from the most recent OS drop, so the webview cannot resolve a drop
+    /// it invented.
+    dropped: VecDeque<(Instant, PathBuf)>,
+}
+
+impl UploadSources {
+    /// Remembers a resolved source, moving a repeated entry back to the front.
+    pub fn allow(&self, path: PathBuf) {
+        let mut state = self.lock();
+        state.allowed.retain(|candidate| candidate != &path);
+        state.allowed.push_front(path);
+        while state.allowed.len() > MAX_REMEMBERED_SOURCES {
+            state.allowed.pop_back();
+        }
+    }
+
+    pub fn is_allowed(&self, path: &Path) -> bool {
+        self.lock()
+            .allowed
+            .iter()
+            .any(|candidate| candidate.as_path() == path)
+    }
+
+    /// Releases a source after a completed upload. A failed attempt keeps its
+    /// entry so the "destination already exists" retry still passes.
+    pub fn release(&self, path: &Path) {
+        self.lock()
+            .allowed
+            .retain(|candidate| candidate.as_path() != path);
+    }
+
+    /// Records the paths of the OS drop that just happened; it replaces any
+    /// previous one so only the latest drop can be resolved.
+    pub fn record_drop(&self, paths: &[PathBuf]) {
+        let now = Instant::now();
+        let mut state = self.lock();
+        state.dropped.clear();
+        state
+            .dropped
+            .extend(paths.iter().cloned().map(|path| (now, path)));
+    }
+
+    /// True when every requested path came from the most recent drop. The drop
+    /// is single use, so a stale payload cannot be replayed.
+    pub fn take_drop(&self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut state = self.lock();
+        state
+            .dropped
+            .retain(|(recorded, _)| now.duration_since(*recorded) <= DROP_TTL);
+        let resolved = !state.dropped.is_empty()
+            && paths
+                .iter()
+                .all(|path| state.dropped.iter().any(|(_, dropped)| dropped == path));
+        if resolved {
+            state.dropped.clear();
+        }
+        resolved
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, UploadState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 const DELETE_PATHS_SCRIPT: &str = r#"
 set -u
@@ -199,14 +292,17 @@ pub async fn write_text(
 
 pub async fn upload(
     registry: &ClusterRegistry,
+    sources: &UploadSources,
     request: ContainerUploadRequest,
     on_progress: Channel<ContainerUploadProgress>,
 ) -> Result<(), String> {
-    let trimmed = request.source_path.trim();
-    if trimmed.is_empty() {
-        return Err("No local file was selected for upload".into());
+    let source = canonical_upload_source(&request.source_path).await?;
+    if !sources.is_allowed(&source) {
+        return Err(format!(
+            "{} was not selected for upload in this session",
+            source.display()
+        ));
     }
-    let source = PathBuf::from(trimmed);
     let size = validate_upload_source(&source, MAX_UPLOAD_BYTES).await?;
     let path = normalize_container_path(&request.path)?;
     reject_root_mutation(&path)?;
@@ -227,7 +323,20 @@ pub async fn upload(
         on_progress,
     )
     .await?;
+    sources.release(&source);
     Ok(())
+}
+
+/// Resolves a client-supplied path to the file it really names, before the
+/// allowlist or the size limit is consulted.
+async fn canonical_upload_source(path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("No local file was selected for upload".into());
+    }
+    tokio::fs::canonicalize(trimmed)
+        .await
+        .map_err(|error| format!("Unable to read {trimmed}: {error}"))
 }
 
 /// Checks a local upload source before the container stream is opened, so a
@@ -1336,5 +1445,69 @@ mod tests {
             "old content"
         );
         assert!(partial_uploads(temporary.path()).is_empty());
+    }
+
+    #[test]
+    fn upload_sources_only_allow_resolved_paths() {
+        let sources = UploadSources::default();
+        let allowed = PathBuf::from("/data/app.conf");
+        let other = PathBuf::from("/etc/shadow");
+
+        sources.allow(allowed.clone());
+
+        assert!(sources.is_allowed(&allowed));
+        assert!(!sources.is_allowed(&other));
+        sources.release(&allowed);
+        assert!(!sources.is_allowed(&allowed));
+    }
+
+    #[test]
+    fn upload_sources_keep_repeated_paths_alive_longest() {
+        let sources = UploadSources::default();
+        for index in 0..MAX_REMEMBERED_SOURCES - 1 {
+            sources.allow(PathBuf::from(format!("/tmp/{index}.txt")));
+        }
+        let repeated = PathBuf::from("/tmp/repeated.txt");
+        sources.allow(repeated.clone());
+        sources.allow(repeated.clone());
+
+        sources.allow(PathBuf::from("/tmp/newest.txt"));
+
+        assert!(
+            !sources.is_allowed(&PathBuf::from("/tmp/0.txt")),
+            "the oldest entry is dropped"
+        );
+        assert!(sources.is_allowed(&repeated));
+        assert!(sources.is_allowed(&PathBuf::from("/tmp/newest.txt")));
+    }
+
+    #[test]
+    fn uploaded_paths_resolve_only_when_the_drop_matches() {
+        let sources = UploadSources::default();
+        let dropped = vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")];
+        sources.record_drop(&dropped);
+
+        assert!(
+            !sources.take_drop(&[PathBuf::from("/etc/shadow")]),
+            "a path that was never dropped is rejected"
+        );
+        assert!(
+            sources.take_drop(&dropped),
+            "the recorded drop still resolves after a rejected attempt"
+        );
+        assert!(!sources.take_drop(&dropped), "a drop is single use");
+    }
+
+    #[test]
+    fn a_new_drop_replaces_the_previous_one() {
+        let sources = UploadSources::default();
+        let first = vec![PathBuf::from("/tmp/first.txt")];
+        let second = vec![PathBuf::from("/tmp/second.txt")];
+
+        sources.record_drop(&first);
+        sources.record_drop(&second);
+
+        assert!(!sources.take_drop(&first));
+        assert!(sources.take_drop(&second));
     }
 }
