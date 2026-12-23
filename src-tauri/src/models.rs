@@ -437,6 +437,9 @@ pub struct ContainerUploadRequest {
     pub path: String,
     /// Local filesystem path of the file to stream.
     pub source_path: String,
+    /// Id the UI can use to cancel this transfer; empty means not cancellable.
+    #[serde(default)]
+    pub upload_id: String,
     #[serde(default)]
     pub overwrite: bool,
 }

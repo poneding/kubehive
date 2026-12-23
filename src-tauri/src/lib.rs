@@ -18,7 +18,7 @@ mod resources;
 mod terminal;
 
 use chrono::Utc;
-use container_files::UploadSources;
+use container_files::{UploadCancels, UploadSources};
 use helm::HelmCatalog;
 use logs::LogStreamRegistry;
 use models::*;
@@ -914,10 +914,20 @@ async fn write_container_text_file(
 async fn upload_container_file(
     registry: State<'_, Arc<ClusterRegistry>>,
     sources: State<'_, Arc<UploadSources>>,
+    cancels: State<'_, Arc<UploadCancels>>,
     request: ContainerUploadRequest,
     on_progress: Channel<ContainerUploadProgress>,
 ) -> Result<(), String> {
-    container_files::upload(&registry, &sources, request, on_progress).await
+    container_files::upload(&registry, &sources, &cancels, request, on_progress).await
+}
+
+/// Stops an in-flight upload. `false` means it had already finished.
+#[tauri::command]
+async fn cancel_container_upload(
+    cancels: State<'_, Arc<UploadCancels>>,
+    upload_id: String,
+) -> Result<bool, String> {
+    Ok(cancels.cancel(&upload_id))
 }
 
 /// Native multi-select dialog for upload sources. `None` means the dialog was
@@ -1496,6 +1506,7 @@ pub fn run() {
             app.manage(Arc::new(WatchRegistry::default()));
             app.manage(Arc::new(LogStreamRegistry::default()));
             app.manage(Arc::new(UploadSources::default()));
+            app.manage(Arc::new(UploadCancels::default()));
             app.manage(Arc::new(TerminalRegistry::default()));
             app.manage(container_terminals.clone());
             app.manage(node_files.clone());
@@ -1581,6 +1592,7 @@ pub fn run() {
             write_container_text_file,
             upload_container_file,
             select_upload_files,
+            cancel_container_upload,
             create_container_directory,
             create_container_file,
             rename_container_path,

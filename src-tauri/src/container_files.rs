@@ -10,13 +10,14 @@ use kube::{
     Client,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
 use tauri::ipc::Channel;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const MAX_BATCH_PATHS: usize = 1_000;
@@ -34,6 +35,8 @@ const MAX_REMEMBERED_SOURCES: usize = 256;
 /// How long the paths of an OS drop stay resolvable before the user has to drop
 /// the files again.
 const DROP_TTL: Duration = Duration::from_secs(300);
+/// Reported when a cancel request wins over the transfer.
+const UPLOAD_CANCELLED: &str = "Upload cancelled before it completed";
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Streams stdin into a `.part` file beside the destination and renames it into
@@ -145,6 +148,49 @@ impl UploadSources {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, UploadState> {
         self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Cancellation handles for in-flight uploads, keyed by the id the UI sends, so
+/// a cancel can be requested while the streaming command is still running.
+#[derive(Default)]
+pub struct UploadCancels {
+    tokens: Mutex<HashMap<String, CancellationToken>>,
+}
+
+impl UploadCancels {
+    /// Registers the upload. An empty id is not registered, so such an upload
+    /// simply cannot be cancelled.
+    fn register(&self, id: &str) -> CancellationToken {
+        let token = CancellationToken::new();
+        if !id.is_empty() {
+            self.lock().insert(id.to_string(), token.clone());
+        }
+        token
+    }
+
+    /// Cancels a running upload; `false` when the id is unknown or finished.
+    pub fn cancel(&self, id: &str) -> bool {
+        let token = self.lock().get(id).cloned();
+        match token {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn finish(&self, id: &str) {
+        if !id.is_empty() {
+            self.lock().remove(id);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, CancellationToken>> {
+        self.tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -293,6 +339,7 @@ pub async fn write_text(
 pub async fn upload(
     registry: &ClusterRegistry,
     sources: &UploadSources,
+    cancels: &UploadCancels,
     request: ContainerUploadRequest,
     on_progress: Channel<ContainerUploadProgress>,
 ) -> Result<(), String> {
@@ -309,20 +356,29 @@ pub async fn upload(
     let file = tokio::fs::File::open(&source)
         .await
         .map_err(|error| format!("Unable to read {}: {error}", source.display()))?;
-    exec_shell_stream(
-        registry,
-        &request.target,
-        UPLOAD_SCRIPT,
-        &[
-            path,
-            size.to_string(),
-            if request.overwrite { "1" } else { "0" }.to_string(),
-        ],
-        file,
-        size,
-        on_progress,
-    )
-    .await?;
+    let token = cancels.register(&request.upload_id);
+    let args = [
+        path,
+        size.to_string(),
+        if request.overwrite { "1" } else { "0" }.to_string(),
+    ];
+    // Cancelling drops the exec stream. That is safe because the container
+    // script only renames the `.part` file once every expected byte arrived.
+    let outcome = tokio::select! {
+        biased;
+        () = token.cancelled() => Err(UPLOAD_CANCELLED.to_string()),
+        result = exec_shell_stream(
+            registry,
+            &request.target,
+            UPLOAD_SCRIPT,
+            &args,
+            file,
+            size,
+            on_progress,
+        ) => result,
+    };
+    cancels.finish(&request.upload_id);
+    outcome?;
     sources.release(&source);
     Ok(())
 }
@@ -1509,5 +1565,28 @@ mod tests {
 
         assert!(!sources.take_drop(&first));
         assert!(sources.take_drop(&second));
+    }
+
+    #[test]
+    fn upload_cancels_only_reach_running_uploads() {
+        let cancels = UploadCancels::default();
+        assert!(!cancels.cancel("upload-1"));
+
+        let token = cancels.register("upload-1");
+        assert!(!token.is_cancelled());
+        assert!(cancels.cancel("upload-1"));
+        assert!(token.is_cancelled());
+
+        cancels.finish("upload-1");
+        assert!(!cancels.cancel("upload-1"));
+    }
+
+    #[test]
+    fn uploads_without_an_id_cannot_be_cancelled() {
+        let cancels = UploadCancels::default();
+        let token = cancels.register("");
+
+        assert!(!cancels.cancel(""));
+        assert!(!token.is_cancelled());
     }
 }

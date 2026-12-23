@@ -438,6 +438,27 @@
   white-space: nowrap;
 }
 
+.file-upload-cancel {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: #78a08b;
+  background: transparent;
+}
+
+.file-upload-cancel:hover:not(:disabled) {
+  color: #f1b0b5;
+  border-color: #562d32;
+  background: #29171a;
+}
+
+.file-upload-cancel:disabled {
+  opacity: .6;
+}
+
 .file-explorer-scroll-area {
   min-height: 0;
   flex: 1;
@@ -1151,6 +1172,16 @@
 
 .file-theme-light .file-upload-progress small {
   color: #5c7c6b;
+}
+
+.file-theme-light .file-upload-cancel {
+  color: #57796a;
+}
+
+.file-theme-light .file-upload-cancel:hover:not(:disabled) {
+  color: #993741;
+  border-color: #ecc4c8;
+  background: #fbeaec;
 }
 
 .file-theme-light .file-dialog-backdrop {

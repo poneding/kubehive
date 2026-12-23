@@ -22,6 +22,11 @@ type UploadProgressState = { name: string; index: number; count: number; sent: n
  * drop when there is exactly one explorer that could own it. */
 let mountedExplorers = 0;
 
+/** Unique id for one transfer, so a cancel can name it before it finishes. */
+function createUploadId() {
+  return `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function normalizePath(value: string) {
   const parts: string[] = [];
   for (const part of value.trim().split("/")) {
@@ -159,6 +164,9 @@ export function ContainerFileExplorer({ target, targetLoading = false, targetUna
   const [editor, setEditor] = useState<{ path: string; content: string; original: string; writable: boolean } | null>(null);
   const [editorBusy, setEditorBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const [uploadCancelling, setUploadCancelling] = useState(false);
+  const uploadIdRef = useRef<string | null>(null);
+  const uploadCancelRef = useRef(false);
   const explorerRef = useRef<HTMLDivElement>(null);
   const uploadHandlerRef = useRef<(files: SelectedUploadFile[], limitBytes: number) => Promise<void>>(async () => {});
   const snapshotChangeRef = useRef(onSnapshotChange);
@@ -436,27 +444,47 @@ export function ContainerFileExplorer({ target, targetLoading = false, targetUna
     setError("");
     const oversized = files.find((file) => file.size > limitBytes);
     if (oversized) { setError(tr(language, "uploadLimit", { name: oversized.name, limit: formatBytes(limitBytes) })); return; }
-    setBusy(true); setUploadProgress(null);
+    setBusy(true); setUploadProgress(null); setUploadCancelling(false);
+    uploadCancelRef.current = false;
     let uploaded = 0;
+    let current = "";
     try {
       if (!nativeBackendAvailable) throw new Error(tr(language, "nativeAppRequired"));
       for (const [index, file] of files.entries()) {
+        current = file.name;
+        // A cancel that arrives between two files stops the batch.
+        if (uploadCancelRef.current) throw new Error(tr(language, "uploadCancelled", { name: file.name }));
         const destination = joinPath(path, file.name);
+        const uploadId = createUploadId();
+        uploadIdRef.current = uploadId;
         const onProgress = (progress: ContainerUploadProgress) => setUploadProgress({ name: file.name, index: index + 1, count: files.length, sent: progress.sent, total: progress.total });
         onProgress({ sent: 0, total: file.size });
         try {
-          await backend.uploadContainerFile(target, destination, file.path, false, onProgress);
+          await backend.uploadContainerFile(target, destination, file.path, uploadId, false, onProgress);
         } catch (uploadError) {
+          if (uploadCancelRef.current) throw uploadError;
           if (!String(uploadError).toLowerCase().includes("exists") || !window.confirm(tr(language, "overwritePrompt", { path: destination }))) throw uploadError;
-          await backend.uploadContainerFile(target, destination, file.path, true, onProgress);
+          await backend.uploadContainerFile(target, destination, file.path, uploadId, true, onProgress);
         }
         uploaded += 1;
       }
       onToast("success", tr(language, "uploaded", { count: uploaded, plural: uploaded === 1 ? "" : "s", path })); refresh();
-    } catch (nextError) { setError(tr(language, "uploadFailed", { count: uploaded, plural: uploaded === 1 ? "" : "s", error: String(nextError) })); }
-    finally { setBusy(false); setUploadProgress(null); }
+    } catch (nextError) {
+      setError(uploadCancelRef.current
+        ? tr(language, "uploadCancelled", { name: current })
+        : tr(language, "uploadFailed", { count: uploaded, plural: uploaded === 1 ? "" : "s", error: String(nextError) }));
+    }
+    finally { setBusy(false); setUploadProgress(null); setUploadCancelling(false); uploadIdRef.current = null; }
   };
   uploadHandlerRef.current = uploadFiles;
+
+  const cancelUpload = () => {
+    const uploadId = uploadIdRef.current;
+    if (!uploadId || uploadCancelling) return;
+    uploadCancelRef.current = true;
+    setUploadCancelling(true);
+    void backend.cancelContainerUpload(uploadId).catch(() => setUploadCancelling(false));
+  };
 
   const chooseUploadFiles = async () => {
     if (!target || busy || containerState !== "ready") return;
@@ -511,7 +539,7 @@ export function ContainerFileExplorer({ target, targetLoading = false, targetUna
       </div>
     </div>
     {!targetChanged && error && <div className="file-explorer-error" role="alert"><span>{error}</span><button onClick={() => setError("")} aria-label={tr(language, "dismiss")}><X size={12} /></button></div>}
-    {uploadProgress && <div className="file-upload-progress"><LoaderCircle className="spin" size={13} /><span role="status" aria-live="polite">{tr(language, "uploadingFile", { name: uploadProgress.name, index: uploadProgress.index, count: uploadProgress.count })}</span><div className="file-upload-progress-track"><i style={{ width: `${uploadProgress.total > 0 ? Math.min(100, Math.round((uploadProgress.sent / uploadProgress.total) * 100)) : 0}%` }} /></div><small>{formatBytes(uploadProgress.sent)} / {formatBytes(uploadProgress.total)}</small></div>}
+    {uploadProgress && <div className="file-upload-progress"><LoaderCircle className="spin" size={13} /><span role="status" aria-live="polite">{tr(language, "uploadingFile", { name: uploadProgress.name, index: uploadProgress.index, count: uploadProgress.count })}</span><div className="file-upload-progress-track"><i style={{ width: `${uploadProgress.total > 0 ? Math.min(100, Math.round((uploadProgress.sent / uploadProgress.total) * 100)) : 0}%` }} /></div><small>{formatBytes(uploadProgress.sent)} / {formatBytes(uploadProgress.total)}</small><button type="button" className="file-upload-cancel" aria-label={tr(language, "cancelUpload")} title={tr(language, "cancelUpload")} disabled={uploadCancelling} onClick={cancelUpload}>{uploadCancelling ? <LoaderCircle className="spin" size={12} /> : <X size={12} />}</button></div>}
     {editor ? <div className="file-text-editor">
       <header><Button variant="ghost" size="icon" aria-label={tr(language, "backToFiles")} title={tr(language, "backToFiles")} onClick={() => setEditor(null)}><ArrowLeft size={14} /></Button><Pencil size={15} /><div><strong>{editor.path.split("/").at(-1)}</strong><small>{editor.path}</small></div>{!editor.writable && <Badge tone="neutral">{tr(language, "readOnly")}</Badge>}{editor.content !== editor.original && <Badge tone="amber">{tr(language, "modified")}</Badge>}<Button size="sm" disabled={!editor.writable || editorBusy || editor.content === editor.original} onClick={() => void saveEditor()}>{editorBusy ? <LoaderCircle className="spin" size={13} /> : <Save size={13} />}{tr(language, "save")}</Button></header>
       <textarea aria-label={tr(language, "editFile", { path: editor.path })} readOnly={!editor.writable} spellCheck={false} value={editor.content} style={{ fontFamily: monoFont, fontSize: contentFontSize }} onChange={(event) => setEditor({ ...editor, content: event.target.value })} onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { event.preventDefault(); void saveEditor(); } }} />

@@ -259,11 +259,13 @@ export const backend = {
   listContainerFiles: (target: ContainerFileTarget, path: string) => call<ContainerFileEntry[]>("list_container_files", { request: { ...target, path } }),
   readContainerTextFile: (target: ContainerFileTarget, path: string) => call<ContainerTextFile>("read_container_text_file", { request: { ...target, path } }),
   writeContainerTextFile: (target: ContainerFileTarget, path: string, content: string) => call<void>("write_container_text_file", { request: { ...target, path, content } }),
-  uploadContainerFile: (target: ContainerFileTarget, path: string, sourcePath: string, overwrite: boolean, onProgress: (progress: ContainerUploadProgress) => void) => {
+  uploadContainerFile: (target: ContainerFileTarget, path: string, sourcePath: string, uploadId: string, overwrite: boolean, onProgress: (progress: ContainerUploadProgress) => void) => {
     const onEvent = new Channel<ContainerUploadProgress>();
     onEvent.onmessage = onProgress;
-    return call<void>("upload_container_file", { request: { ...target, path, sourcePath, overwrite }, onProgress: onEvent });
+    return call<void>("upload_container_file", { request: { ...target, path, sourcePath, uploadId, overwrite }, onProgress: onEvent });
   },
+  /** Stops an in-flight upload; resolves `false` when it already finished. */
+  cancelContainerUpload: (uploadId: string) => call<boolean>("cancel_container_upload", { uploadId }),
   /** Without `paths` the native file dialog opens; `paths` resolves a dropped selection. */
   selectUploadFiles: (paths?: string[]) => call<UploadSelection | null>("select_upload_files", paths ? { paths } : undefined),
   createContainerDirectory: (target: ContainerFileTarget, path: string) => call<void>("create_container_directory", { request: { ...target, path } }),
