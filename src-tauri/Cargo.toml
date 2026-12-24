@@ -1,6 +1,6 @@
 [package]
 name = "kubehive"
-version = "0.1.9"
+version = "0.9.10"
 description = "A high-performance multi-cluster Kubernetes desktop client"
 authors = ["KubeHive contributors"]
 edition = "2021"
