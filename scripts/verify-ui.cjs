@@ -249,7 +249,9 @@ async function main() {
     await evictionDialog.waitFor({ state: "detached" });
     const cancelledWithoutInvoke = await page.evaluate(() => window.__kubehiveVerifyUi.evictAttempts === 0);
 
-    await apiRow.locator("td:not(.selection-col)").first().click();
+    // Click the name text, not the cell: the cell's centre is where the
+    // hover-revealed copy button sits, and that button stops propagation.
+    await apiRow.locator(".resource-name-line strong").first().click();
     const detail = page.locator(".sheet-right");
     await detail.waitFor();
     await detail.getByRole("button", { name: "Evict", exact: true }).click();

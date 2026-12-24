@@ -153,7 +153,7 @@ const pods = [{
     await page.getByRole("button", { name: "Pods", exact: true }).click();
     const row = page.locator(".resource-table tbody tr[data-index]").filter({ hasText: "api-0" });
     await row.waitFor();
-    await row.locator("td:not(.selection-col)").first().click();
+    await row.locator(".resource-name-line strong").first().click();
     await page.locator(".sheet-right").waitFor();
     await page.locator(".sheet-right").getByRole("button", { name: "Logs", exact: true }).click();
     await viewport.waitFor();

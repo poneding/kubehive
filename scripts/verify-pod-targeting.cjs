@@ -209,7 +209,7 @@ const records = {
     await page.getByRole("button", { name: "Pods", exact: true }).click();
     const podRow = page.locator(".resource-table tbody tr").filter({ hasText: "shop-7d6f9b5c6-bbb" }).first();
     await podRow.waitFor();
-    await podRow.locator("td:not(.selection-col)").first().click();
+    await podRow.locator(".resource-name-line strong").first().click();
     await page.locator(".sheet-right").waitFor();
     await page.locator(".sheet-right").getByRole("button", { name: "Terminal", exact: true }).click();
     await page.locator(".pod-target-combobox .combobox-trigger").waitFor();
@@ -233,7 +233,7 @@ const records = {
     await page.getByRole("button", { name: "Deployments", exact: true }).click();
     const idleRow = page.locator(".resource-table tbody tr").filter({ hasText: "idle" }).first();
     await idleRow.waitFor();
-    await idleRow.locator("td:not(.selection-col)").first().click();
+    await idleRow.locator(".resource-name-line strong").first().click();
     await page.locator(".sheet-right").waitFor();
     const headerAction = (label) => page.locator(`.sheet-right .detail-header-actions button[aria-label="${label}"]`);
     await headerAction("Logs").waitFor();
@@ -273,7 +273,7 @@ const records = {
     await page.getByRole("button", { name: "StatefulSets", exact: true }).click();
     const ghostRow = page.locator(".resource-table tbody tr").filter({ hasText: "ghost" }).first();
     await ghostRow.waitFor();
-    await ghostRow.locator("td:not(.selection-col)").first().click();
+    await ghostRow.locator(".resource-name-line strong").first().click();
     await page.locator(".sheet-right").waitFor();
     const ghostLogsEnabled = await headerAction("Logs").isEnabled();
     await headerAction("Logs").click();
